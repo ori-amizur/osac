@@ -48,11 +48,21 @@ func (r *Reconciler) cleanupWorker(ctx context.Context, co *v1alpha1.ClusterOrde
 	if err != nil {
 		return false, err
 	}
-	agent, err := r.cleanupAgent(ctx, co, *w, state.bmi)
+	agent, adopted, err := r.cleanupAgent(ctx, co, *w, state.bmi)
 	if err != nil {
 		return false, err
 	}
 	if agent != nil {
+		if adopted {
+			uid := string(agent.GetUID())
+			if uid == "" {
+				return false, fmt.Errorf("cleanup Agent %s has no UID for durable association", agent.GetName())
+			}
+			// A re-registered replacement is a different incarnation. Persist
+			// its identity before any detach or delete side effect.
+			w.Agent = &v1alpha1.WorkerAgentReference{Name: agent.GetName(), UID: uid}
+			return false, nil
+		}
 		if co.Spec.SupportsAutomaticCaaSEndpoints && w.Agent == nil {
 			uid := string(agent.GetUID())
 			if uid == "" {
@@ -111,11 +121,13 @@ func (r *Reconciler) recoverCleanupBMI(ctx context.Context, co *v1alpha1.Cluster
 // Read the complete namespace through the uncached reader: selector/cache
 // omission cannot authorize infrastructure deletion. Association is strict and
 // includes unlabelled, not-yet-bound Agents matching the recorded BMI NICs.
-func (r *Reconciler) cleanupAgent(ctx context.Context, co *v1alpha1.ClusterOrder, w v1alpha1.WorkerStatus, bmi *privatev1.BareMetalInstance) (*unstructured.Unstructured, error) {
+// adopted reports a recorded identity that is confirmed gone and replaced by a
+// same-name, detached Agent, which must be recorded before it is acted on.
+func (r *Reconciler) cleanupAgent(ctx context.Context, co *v1alpha1.ClusterOrder, w v1alpha1.WorkerStatus, bmi *privatev1.BareMetalInstance) (*unstructured.Unstructured, bool, error) {
 	agents := &unstructured.UnstructuredList{}
 	agents.SetGroupVersionKind(agentGVK.GroupVersion().WithKind("AgentList"))
 	if err := r.apiReader.List(ctx, agents, client.InNamespace(co.Namespace)); err != nil {
-		return nil, fmt.Errorf("observing cleanup Agents: %w", err)
+		return nil, false, fmt.Errorf("observing cleanup Agents: %w", err)
 	}
 	var matched *unstructured.Unstructured
 	for i := range agents.Items {
@@ -129,13 +141,13 @@ func (r *Reconciler) cleanupAgent(ctx context.Context, co *v1alpha1.ClusterOrder
 					// checks below; never adopt or delete it solely by name.
 				} else {
 					if err := verifyAgentBinding(agent, co, &w); err != nil {
-						return nil, err
+						return nil, false, err
 					}
 					if tenant := agent.GetAnnotations()[tenantAnnotationKey]; tenant != "" && tenant != tenantOf(co) {
-						return nil, fmt.Errorf("agent %s belongs to another tenant", agent.GetName())
+						return nil, false, fmt.Errorf("agent %s belongs to another tenant", agent.GetName())
 					}
 					if matched != nil {
-						return nil, fmt.Errorf("ambiguous cleanup Agents for worker %s", w.Name)
+						return nil, false, fmt.Errorf("ambiguous cleanup Agents for worker %s", w.Name)
 					}
 					matched = agent
 					continue
@@ -144,13 +156,13 @@ func (r *Reconciler) cleanupAgent(ctx context.Context, co *v1alpha1.ClusterOrder
 				if cleanupAgentInScope(agent, co) {
 					if err := validateCleanupInventory(agent); err != nil {
 						if replacementIdentity {
-							return nil, fmt.Errorf("%w: replacement Agent %s inventory is unavailable", errReplacementAgentPending, agent.GetName())
+							return nil, false, fmt.Errorf("%w: replacement Agent %s inventory is unavailable", errReplacementAgentPending, agent.GetName())
 						}
-						return nil, err
+						return nil, false, err
 					}
 				}
 				if agent.GetLabels()[workerNameLabel] == w.Name || macsIntersect(extractAgentMACs(agent), nicMACs(bmi)) {
-					return nil, fmt.Errorf("%w: a different Agent %s is associated with worker %s; cleanup is not authorized",
+					return nil, false, fmt.Errorf("%w: a different Agent %s is associated with worker %s; cleanup is not authorized",
 						errConflictingAgentPending, agent.GetName(), w.Name)
 				}
 				continue
@@ -160,30 +172,56 @@ func (r *Reconciler) cleanupAgent(ctx context.Context, co *v1alpha1.ClusterOrder
 		if !associated && cleanupAgentInScope(agent, co) {
 			if err := validateCleanupInventory(agent); err != nil {
 				if replacementIdentity {
-					return nil, fmt.Errorf("%w: replacement Agent %s inventory is unavailable", errReplacementAgentPending, agent.GetName())
+					return nil, false, fmt.Errorf("%w: replacement Agent %s inventory is unavailable", errReplacementAgentPending, agent.GetName())
 				}
-				return nil, err
+				return nil, false, err
 			}
 		}
 		if !associated && !macsIntersect(extractAgentMACs(agent), nicMACs(bmi)) {
 			continue
 		}
 		if replacementIdentity {
-			return nil, fmt.Errorf("%w: Agent %s with UID %s is associated with worker %s",
-				errReplacementAgentPending, agent.GetName(), agent.GetUID(), w.Name)
+			if err := verifyReplacementCleanupTarget(agent, co, w.Name); err != nil {
+				return nil, false, err
+			}
+			if matched != nil {
+				return nil, false, fmt.Errorf("ambiguous cleanup Agents for worker %s", w.Name)
+			}
+			matched = agent
+			continue
 		}
 		if err := verifyAgentBinding(agent, co, &w); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if tenant := agent.GetAnnotations()[tenantAnnotationKey]; tenant != "" && tenant != tenantOf(co) {
-			return nil, fmt.Errorf("agent %s belongs to another tenant", agent.GetName())
+			return nil, false, fmt.Errorf("agent %s belongs to another tenant", agent.GetName())
 		}
 		if matched != nil {
-			return nil, fmt.Errorf("ambiguous cleanup Agents for worker %s", w.Name)
+			return nil, false, fmt.Errorf("ambiguous cleanup Agents for worker %s", w.Name)
 		}
 		matched = agent
 	}
-	return matched, nil
+	return matched, matched != nil && w.Agent != nil && string(matched.GetUID()) != w.Agent.UID, nil
+}
+
+// A replacement incarnation must never authorize cleanup on its own. It is a
+// cleanup target only when Assisted reports it detached and unbound, and it
+// carries no other cluster, worker or tenant binding. The uncached list is
+// authoritative, so a same-name Agent with a different UID is a new
+// incarnation of a recorded identity that is confirmed gone.
+func verifyReplacementCleanupTarget(agent *unstructured.Unstructured, co *v1alpha1.ClusterOrder, workerName string) error {
+	state, _, err := unstructured.NestedString(agent.Object, "status", "debugInfo", "state")
+	if err != nil || state != "known-unbound" || !isDetachedKnownUnbound(agent, state) {
+		return fmt.Errorf("%w: replacement Agent %s with UID %s is bound to a cluster or machine",
+			errReplacementAgentPending, agent.GetName(), agent.GetUID())
+	}
+	if err := agentBindingConflict(agent, co, workerName); err != nil {
+		return err
+	}
+	if tenant := agent.GetAnnotations()[tenantAnnotationKey]; tenant != "" && tenant != tenantOf(co) {
+		return fmt.Errorf("agent %s belongs to another tenant", agent.GetName())
+	}
+	return nil
 }
 
 // Scoped inventory that cannot be interpreted is unknown association, never

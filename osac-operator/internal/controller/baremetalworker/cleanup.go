@@ -215,7 +215,7 @@ func validateCleanupInventory(agent *unstructured.Unstructured) error {
 
 func cleanupAgentInScope(agent *unstructured.Unstructured, co *v1alpha1.ClusterOrder) bool {
 	labels := agent.GetLabels()
-	return labels[clusterOrderLabel] == co.Name || labels[legacyClusterOrderLabel] == co.Name || labels[infraEnvAgentLabel] == co.Name+infraEnvNameSuffix
+	return labels[clusterOrderLabel] == co.Name || labels[infraEnvAgentLabel] == co.Name+infraEnvNameSuffix
 }
 
 func (r *Reconciler) requestCleanupAgent(ctx context.Context, co *v1alpha1.ClusterOrder, w *v1alpha1.WorkerStatus, agent *unstructured.Unstructured) error {
